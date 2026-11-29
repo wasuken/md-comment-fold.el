@@ -32,6 +32,12 @@
 
 ;;; Code:
 
+(defvar md-comment-fold-mode)
+(declare-function treesit-node-at "treesit")
+(declare-function treesit-parent-until "treesit")
+(declare-function treesit-node-type "treesit")
+(declare-function treesit-parser-list "treesit")
+
 (defgroup md-comment-fold nil
   "Fold HTML comments in Markdown buffers."
   :group 'text
