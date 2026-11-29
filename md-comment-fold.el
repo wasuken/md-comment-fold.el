@@ -6,7 +6,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: outlines, convenience, text
-;; URL: https://github.com/wasuken/md-comment-fold
+;; URL: https://github.com/wasuken/md-comment-fold.el
 
 ;; This file is not part of GNU Emacs.
 
