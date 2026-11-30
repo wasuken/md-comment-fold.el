@@ -65,6 +65,10 @@ the whole match is used as the body."
   :type '(choice (const :tag "Fold all comments" nil)
                  (string :tag "Prefix")))
 
+(defcustom md-comment-fold-merge-adjacent t
+  "非 nil なら、間が空白・タブ・改行だけの対象コメントをまとめて畳む。"
+  :type 'boolean)
+
 (defcustom md-comment-fold-skip-code-blocks t
   "If non-nil, do not fold comments inside fenced or indented code blocks.
 Indented code blocks require an active tree-sitter parser."
@@ -189,8 +193,10 @@ Always find fences first so their backticks cannot open inline spans."
   (remove-overlays (point-min) (point-max) 'md-comment-fold t))
 
 (defun md-comment-fold--make-overlay (start end body)
-  "Make a fold overlay from START to END for comment BODY."
-  (let* ((glyph (if (string-search "\n" body)
+  "START から END を畳み、BODY をホバー表示する。"
+  (let* ((glyph (if (save-excursion
+                     (goto-char start)
+                     (search-forward "\n" end t))
                     md-comment-fold-multiline-glyph
                   md-comment-fold-glyph))
          (str (propertize glyph 'face 'shadow))
@@ -202,6 +208,25 @@ Always find fences first so their backticks cannot open inline spans."
     (overlay-put ov 'display str)
     (overlay-put ov 'help-echo body)
     ov))
+
+(defun md-comment-fold--group-comments (comments)
+  "出現順の COMMENTS を、間が空白・タブ・改行だけのグループに分ける。
+各候補は (開始位置 終了位置 本文)。まとめる設定が nil なら個別に返す。"
+  (let (groups group previous)
+    (dolist (comment comments)
+      (if (and md-comment-fold-merge-adjacent previous
+               (save-excursion
+                 (goto-char (cadr previous))
+                 (skip-chars-forward " \t\n" (car comment))
+                 (= (point) (car comment))))
+          (push comment group)
+        (when group
+          (push (nreverse group) groups))
+        (setq group (list comment)))
+      (setq previous comment))
+    (when group
+      (push (nreverse group) groups))
+    (nreverse groups)))
 
 (defun md-comment-fold--reveal ()
   "Show the original text of the comment at point; fold the others."
@@ -220,7 +245,7 @@ Always find fences first so their backticks cannot open inline spans."
     (save-excursion
       (save-match-data
         (md-comment-fold--clear)
-        (let ((ranges (md-comment-fold--code-ranges)))
+        (let ((ranges (md-comment-fold--code-ranges)) comments)
           (goto-char (point-min))
           (while (re-search-forward md-comment-fold-regexp nil t)
             (let* ((start (match-beginning 0))
@@ -232,7 +257,11 @@ Always find fences first so their backticks cannot open inline spans."
                   (goto-char (1+ start))
                 (when (or (null md-comment-fold-only-prefix)
                           (string-prefix-p md-comment-fold-only-prefix body))
-                  (md-comment-fold--make-overlay start end body))))))))
+                  (push (list start end body) comments)))))
+          (dolist (group (md-comment-fold--group-comments (nreverse comments)))
+            (md-comment-fold--make-overlay
+             (caar group) (cadr (car (last group)))
+             (mapconcat #'caddr group "\n"))))))
     (md-comment-fold--reveal)))
 
 (defun md-comment-fold--schedule (&rest _)
