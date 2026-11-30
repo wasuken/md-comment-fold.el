@@ -33,10 +33,13 @@
 ;;; Code:
 
 (defvar md-comment-fold-mode)
-(declare-function treesit-node-at "treesit")
-(declare-function treesit-parent-until "treesit")
 (declare-function treesit-node-type "treesit")
 (declare-function treesit-parser-list "treesit")
+(declare-function treesit-parser-root-node "treesit")
+(declare-function treesit-node-child-count "treesit")
+(declare-function treesit-node-child "treesit")
+(declare-function treesit-node-start "treesit")
+(declare-function treesit-node-end "treesit")
 
 (defgroup md-comment-fold nil
   "Fold HTML comments in Markdown buffers."
@@ -63,7 +66,12 @@ the whole match is used as the body."
                  (string :tag "Prefix")))
 
 (defcustom md-comment-fold-skip-code-blocks t
-  "If non-nil, do not fold comments inside code blocks."
+  "If non-nil, do not fold comments inside fenced or indented code blocks.
+Indented code blocks require an active tree-sitter parser."
+  :type 'boolean)
+
+(defcustom md-comment-fold-skip-inline-code t
+  "If non-nil, do not fold comments inside inline backtick code spans."
   :type 'boolean)
 
 (defcustom md-comment-fold-idle-delay 0.1
@@ -72,32 +80,109 @@ the whole match is used as the body."
 
 (defvar-local md-comment-fold--timer nil)
 
-(defun md-comment-fold--in-fence-p (pos)
-  "Return non-nil if POS is inside a fenced code block (fence-count heuristic)."
+(defun md-comment-fold--fence-ranges ()
+  "Return sorted, half-open ranges of fenced code blocks."
   (save-excursion
-    (save-match-data
-      (goto-char (point-min))
-      (let ((n 0))
-        (while (re-search-forward "^[ \t]*\\(?:```\\|~~~\\)" pos t)
-          (setq n (1+ n)))
-        (= 1 (% n 2))))))
+    (goto-char (point-min))
+    (let (ranges start character size)
+      (while (not (eobp))
+        (when (looking-at " \\{0,3\\}\\(`\\{3,\\}\\|~\\{3,\\}\\)\\(.*\\)$")
+          (let* ((run (match-string 1))
+                 (tail (match-string 2))
+                 (char (aref run 0)))
+            (if start
+                (when (and (= char character)
+                           (>= (length run) size)
+                           (string-match-p "\\`[ \t]*\\'" tail))
+                  (push (cons start (min (point-max) (1+ (line-end-position))))
+                        ranges)
+                  (setq start nil))
+              (when (or (= char ?~) (not (string-search "`" tail)))
+                (setq start (point) character char size (length run))))))
+        (forward-line 1))
+      (when start
+        (push (cons start (point-max)) ranges))
+      (nreverse ranges))))
 
-(defun md-comment-fold--in-code-p (pos)
-  "Return non-nil if POS is inside a code block.
-Use tree-sitter when a parser is active, otherwise count fences."
+(defun md-comment-fold--span-ranges (tokens)
+  "Pair backtick TOKENS within one paragraph and return code ranges.
+TOKENS are vectors [START END ESCAPED NEXT], in reverse buffer order.
+Only equal-length runs can pair; escaped runs cannot open a span."
+  (let ((next (make-hash-table :test #'eql)) ranges)
+    (dolist (token tokens)
+      (let ((size (- (aref token 1) (aref token 0))))
+        (aset token 3 (gethash size next))
+        (puthash size token next)))
+    (setq tokens (nreverse tokens))
+    (while tokens
+      (let* ((token (pop tokens))
+             (close (aref token 3)))
+        (when (and close (not (aref token 2)))
+          (push (cons (aref token 0) (aref close 1)) ranges)
+          (while (and tokens (<= (aref (car tokens) 0) (aref close 0)))
+            (pop tokens)))))
+    ranges))
+
+(defun md-comment-fold--inline-ranges (start end)
+  "Return inline code ranges between START and END, outside fences."
+  (save-excursion
+    (goto-char start)
+    (let (tokens ranges)
+      (while (re-search-forward "`+\\|\n[ \t]*\n" end t)
+        (if (= (char-after (match-beginning 0)) ?`)
+            (let ((beg (match-beginning 0))
+                  (finish (match-end 0))
+                  (slashes 0))
+              (save-excursion
+                (goto-char beg)
+                (while (and (> (point) start) (= (char-before) ?\\))
+                  (setq slashes (1+ slashes))
+                  (backward-char)))
+              (push (vector beg finish (= (% slashes 2) 1) nil) tokens))
+          (setq ranges (nconc (md-comment-fold--span-ranges tokens) ranges)
+                tokens nil)))
+      (nconc (md-comment-fold--span-ranges tokens) ranges))))
+
+(defun md-comment-fold--treesit-ranges ()
+  "Collect enabled code ranges from all active tree-sitter parsers.
+Walking each parser root also covers the separate markdown-inline parser.
+On any tree-sitter error, leave range detection to the fallback scanner."
   (condition-case nil
-      (if (and (fboundp 'treesit-parser-list) (treesit-parser-list))
-          (let ((node (treesit-node-at pos)))
-            (and node
-                 (treesit-parent-until
-                  node
-                  (lambda (n)
-                    (member (treesit-node-type n)
-                            '("fenced_code_block" "indented_code_block")))
-                  t)
-                 t))
-        (md-comment-fold--in-fence-p pos))
+      (when (and (fboundp 'treesit-parser-list) (treesit-parser-list))
+        (let (ranges)
+          (dolist (parser (treesit-parser-list))
+            (let ((nodes (list (treesit-parser-root-node parser))))
+              (while nodes
+                (let* ((node (pop nodes))
+                       (type (treesit-node-type node)))
+                  (if (or (and md-comment-fold-skip-code-blocks
+                               (member type '("fenced_code_block"
+                                              "indented_code_block")))
+                          (and md-comment-fold-skip-inline-code
+                               (equal type "code_span")))
+                      (push (cons (treesit-node-start node)
+                                  (treesit-node-end node)) ranges)
+                    (dotimes (i (treesit-node-child-count node))
+                      (push (treesit-node-child node i) nodes)))))))
+          ranges))
     (error nil)))
+
+(defun md-comment-fold--code-ranges ()
+  "Compute sorted code ranges once for the current scan.
+Always find fences first so their backticks cannot open inline spans."
+  (when (or md-comment-fold-skip-code-blocks md-comment-fold-skip-inline-code)
+    (let* ((fences (md-comment-fold--fence-ranges))
+           (ranges (and md-comment-fold-skip-code-blocks (copy-sequence fences)))
+           (start (point-min)))
+      (when md-comment-fold-skip-inline-code
+        (dolist (fence fences)
+          (setq ranges (nconc (md-comment-fold--inline-ranges start (car fence))
+                              ranges)
+                start (cdr fence)))
+        (setq ranges (nconc (md-comment-fold--inline-ranges start (point-max))
+                            ranges)))
+      (sort (nconc (md-comment-fold--treesit-ranges) ranges)
+            (lambda (a b) (< (car a) (car b)))))))
 
 (defun md-comment-fold--clear ()
   "Delete all fold overlays in the current buffer."
@@ -135,16 +220,19 @@ Use tree-sitter when a parser is active, otherwise count fences."
     (save-excursion
       (save-match-data
         (md-comment-fold--clear)
-        (goto-char (point-min))
-        (while (re-search-forward md-comment-fold-regexp nil t)
-          (let* ((start (match-beginning 0))
-                 (end (match-end 0))
-                 (body (string-trim (or (match-string 1) (match-string 0)))))
-            (when (and (or (null md-comment-fold-only-prefix)
-                           (string-prefix-p md-comment-fold-only-prefix body))
-                       (not (and md-comment-fold-skip-code-blocks
-                                 (md-comment-fold--in-code-p start))))
-              (md-comment-fold--make-overlay start end body))))))
+        (let ((ranges (md-comment-fold--code-ranges)))
+          (goto-char (point-min))
+          (while (re-search-forward md-comment-fold-regexp nil t)
+            (let* ((start (match-beginning 0))
+                   (end (match-end 0))
+                   (body (string-trim (or (match-string 1) (match-string 0)))))
+              (while (and ranges (<= (cdar ranges) start))
+                (pop ranges))
+              (if (and ranges (<= (caar ranges) start))
+                  (goto-char (1+ start))
+                (when (or (null md-comment-fold-only-prefix)
+                          (string-prefix-p md-comment-fold-only-prefix body))
+                  (md-comment-fold--make-overlay start end body))))))))
     (md-comment-fold--reveal)))
 
 (defun md-comment-fold--schedule (&rest _)
